@@ -11,6 +11,14 @@ export const ReleaseHealth = z.object({
     }),
 })
 
+// The other "workers connected but idle" state: under isolate + STRICT a worker that cannot prepare its
+// sandbox egress pauses polling and takes no jobs. In the combined WORKER_AND_APP container it has no
+// health server of its own to report that on, so this is the only place the app can surface it.
+export const EgressHealth = z.object({
+    total: z.number(),
+    unavailable: z.number(),
+})
+
 export const GetSystemHealthChecksResponse = z.object({
     latestVersion: z.string(),
     appCpu: z.boolean(),
@@ -20,6 +28,7 @@ export const GetSystemHealthChecksResponse = z.object({
     workerRam: z.boolean().nullable(),
     database: z.boolean(),
     release: ReleaseHealth,
+    egress: EgressHealth,
 })
 
 // Server-measured infra round-trip, so a cross-region benchmark client gets the authoritative
@@ -83,6 +92,7 @@ export const GetDiagnosticsResponse = z.object({
 })
 
 export type ReleaseHealth = z.infer<typeof ReleaseHealth>
+export type EgressHealth = z.infer<typeof EgressHealth>
 export type GetSystemHealthChecksResponse = z.infer<typeof GetSystemHealthChecksResponse>
 export type InfraCheck = z.infer<typeof InfraCheck>
 export type DeploymentConfig = z.infer<typeof DeploymentConfig>

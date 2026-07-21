@@ -40,7 +40,24 @@ describe('System Health API', () => {
                         mismatchedVersions: expect.any(Array),
                     },
                 },
+                egress: {
+                    total: expect.any(Number),
+                    unavailable: expect.any(Number),
+                },
             })
+        })
+
+        // The combined WORKER_AND_APP container runs no worker health server, so this block is the only
+        // place a worker that prepared no sandbox egress (and is therefore taking zero jobs) shows up.
+        it('reports no egress-unavailable workers when none are connected', async () => {
+            const ctx = await createTestContext(app!)
+
+            const response = await ctx.get('/v1/health/system')
+
+            expect(response?.statusCode).toBe(StatusCodes.OK)
+            const { egress } = response?.json()
+            expect(egress.total).toBe(0)
+            expect(egress.unavailable).toBe(0)
         })
 
         it('reports no worker version skew when no workers are connected', async () => {

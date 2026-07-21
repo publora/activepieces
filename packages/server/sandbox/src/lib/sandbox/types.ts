@@ -19,6 +19,9 @@ export type CreateSandboxProcessParams = {
     mounts: SandboxMount[]
     env: Record<string, string>
     resourceLimits: SandboxResourceLimits
+    // When set, the isolate box is launched inside this pre-provisioned network namespace
+    // (`ip netns exec <netnsName> isolate … --share-net`) instead of the host netns.
+    netnsName?: string
 }
 
 export type SandboxProcessMaker = {
@@ -56,6 +59,20 @@ export type SandboxInitOptions = {
     command?: string[]
     baseMounts?: SandboxMount[]
     wsRpcPort?: number
+    // Resolves the per-box egress network namespace when running isolate + STRICT; null otherwise.
+    // When non-null, the box runs in `netnsName` and the WS-RPC server binds `gatewayHost`.
+    getEgress?: (log: SandboxLogger) => Promise<EgressInfo | null>
+    egressNeedsRotation?: (log: SandboxLogger) => Promise<boolean>
+}
+
+export type EgressInfo = {
+    netnsName: string
+    gatewayHost: string
+    callbackApiUrl: string | null
+    callbackPort: number | null
+    apiAllow: string | null
+    apiHostPin: string | null
+    fingerprint: string
 }
 
 export type SandboxOptions = {

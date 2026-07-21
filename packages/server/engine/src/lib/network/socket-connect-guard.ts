@@ -21,7 +21,10 @@ export function installSocketConnectGuard(policy: GuardPolicy): UninstallFn {
 }
 
 function readConnectTarget(args: unknown[]): ConnectTarget | undefined {
-    const first = args[0]
+    // net.connect() (and therefore undici, and therefore every fetch) calls normalizeArgs first and hands
+    // Socket.prototype.connect the resulting [options, callback] ARRAY, which it accepts as-is. Skipping
+    // arrays here read every one of those connects as "no target" and waved them straight through.
+    const first = Array.isArray(args[0]) ? args[0][0] : args[0]
     if (typeof first === 'object' && first !== null && !Array.isArray(first)) {
         const opts = first as { host?: string, port?: number }
         return { host: opts.host, port: opts.port }
@@ -35,21 +38,28 @@ function readConnectTarget(args: unknown[]): ConnectTarget | undefined {
 
 function isBlockedRawIpTarget({ target, policy }: IsBlockedRawIpTargetParams): boolean {
     const host = target?.host
-    if (!host || isIP(host) === 0) return false
+    if (!host) return false
+    // A pinned hostname resolves without the dns guard's blocked-IP check, so it has to be gated here
+    // instead: the pin exists to reach ONE endpoint, and must not turn its addresses into a hostname that
+    // reaches every port on them. Connects arrive carrying the hostname, not the address, because the
+    // resolution happens behind Socket.connect.
+    const pinned = policy.pinnedHosts.get(host.toLowerCase())
+    if (pinned) {
+        return !pinned.some((ip) => isExemptHostPort({ host: ip, port: target?.port, policy }))
+    }
+    if (isIP(host) === 0) return false
     if (!ssrfIpClassifier.isBlockedIp({ ip: host, allowList: policy.allowList })) return false
-    return !isExemptLoopbackPort({ host, port: target?.port, policy })
+    return !isExemptHostPort({ host, port: target?.port, policy })
 }
 
-function isExemptLoopbackPort({ host, port, policy }: IsExemptLoopbackPortParams): boolean {
-    if (!LOOPBACK_IPS.has(host) || port === undefined) return false
-    return policy.allowedLoopbackPorts.has(port)
+function isExemptHostPort({ host, port, policy }: IsExemptHostPortParams): boolean {
+    if (port === undefined) return false
+    return policy.allowedHostPorts.has(`${host}:${port}`)
 }
 
 function buildBlockedError({ host, ip }: BuildBlockedErrorParams): SSRFBlockedError {
     return new SSRFBlockedError({ host, ip })
 }
-
-const LOOPBACK_IPS = new Set(['127.0.0.1', '::1'])
 
 type ConnectTarget = {
     host?: string
@@ -61,7 +71,7 @@ type IsBlockedRawIpTargetParams = {
     policy: GuardPolicy
 }
 
-type IsExemptLoopbackPortParams = {
+type IsExemptHostPortParams = {
     host: string
     port: number | undefined
     policy: GuardPolicy

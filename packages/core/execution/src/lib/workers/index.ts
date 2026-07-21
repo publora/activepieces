@@ -38,6 +38,9 @@ export const WorkerProps = z.object({
     SANDBOX_MEMORY_LIMIT: z.string().optional(),
     REUSE_SANDBOX: z.string().optional(),
     version: z.string().optional(),
+    // Absent until the worker has run the isolate + STRICT capability probe, which happens after this
+    // payload is first sent, so the app learns an 'unavailable' verdict from the next connect onward.
+    egressStatus: z.enum(['ok', 'unavailable']).optional(),
 })
 
 export type WorkerProps = z.infer<typeof WorkerProps>

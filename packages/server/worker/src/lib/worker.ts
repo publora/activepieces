@@ -1,9 +1,9 @@
 import { createServer } from 'http'
 import os from 'os'
 import { ActivepiecesError, isNil, spreadIfDefined, tryCatch } from '@activepieces/core-utils'
-import { createResolver, createSandboxRuntime, Runtime } from '@activepieces/sandbox'
+import { createResolver, createSandboxRuntime, type EgressNetworkLease, isIsolateMode, prepareEgressEnvironment, Runtime } from '@activepieces/sandbox'
 import { apVersionUtil, onCallService, systemUsage, UNKNOWN_VERSION, wideEvent } from '@activepieces/server-utils'
-import { ApiToWorkerContract, ConsumeJobRequest, createNotifyServer, createRpcClient, EngineResponseStatus, ExecutionMode, JobData, SandboxInformation, WebsocketServerEvent, WorkerJobType, WorkerMachineHealthcheckRequest, WorkerProps, WorkerSettingsResponse, WorkerToApiContract } from '@activepieces/shared'
+import { ApiToWorkerContract, ConsumeJobRequest, createNotifyServer, createRpcClient, EngineResponseStatus, ExecutionMode, JobData, NetworkMode, SandboxInformation, WebsocketServerEvent, WorkerJobType, WorkerMachineHealthcheckRequest, WorkerProps, WorkerSettingsResponse, WorkerToApiContract } from '@activepieces/shared'
 import { createLogger } from 'evlog'
 import { nanoid } from 'nanoid'
 import { io, Socket } from 'socket.io-client'
@@ -20,7 +20,14 @@ const AP_VERSION = apVersionUtil.getCurrentRelease()
 
 const VERSION_MISMATCH_POLL_PAUSE_MS = 10_000
 
+const BOX_EGRESS_POLL_PAUSE_MS = 30_000
+
+const EGRESS_UNAVAILABLE_REMINDER_MS = 60_000
+
+const EGRESS_UNAVAILABLE_MESSAGE = 'STRICT egress preparation failed — this worker is taking NO jobs instead of failing every one. Causes: missing privileges/tooling (CAP_NET_ADMIN, iproute2, iptables, ip6tables), net.ipv4.ip_forward not enabled on the host (the worker verifies but does not set it), the egress subnet overlapping a host network (set AP_SANDBOX_EGRESS_SUBNET to a free /16), or another worker already owning this network namespace. Fix and restart the worker'
+
 let pagedForUnreadableWorkerVersion = false
+let pagedForEgressUnavailable = false
 
 function pageOnceForUnreadableWorkerVersion(workerLog: typeof logger): void {
     if (pagedForUnreadableWorkerVersion) {
@@ -33,6 +40,20 @@ function pageOnceForUnreadableWorkerVersion(workerLog: typeof logger): void {
         params: { workerVersion: AP_VERSION },
     }).catch((pageError) => {
         workerLog.error({ pageError }, 'Failed to send on-call page for unreadable worker version')
+    })
+}
+
+function pageOnceForEgressUnavailable({ error }: { error: unknown }): void {
+    if (pagedForEgressUnavailable) {
+        return
+    }
+    pagedForEgressUnavailable = true
+    onCallService(logger, workerSettings.getSettings().PAGE_ONCALL_WEBHOOK).page({
+        code: 'WORKER_EGRESS_CAPABILITIES_UNAVAILABLE',
+        message: 'STRICT sandbox egress capabilities failed; polling is paused and will NOT self-heal on reconnect until privileges/tooling/allow-list are fixed and the worker is restarted',
+        params: { error: String(error) },
+    }).catch((pageError) => {
+        logger.error({ pageError }, 'Failed to send on-call page for unavailable STRICT egress capabilities')
     })
 }
 
@@ -61,6 +82,13 @@ const workerHostname = os.hostname()
 let healthServerInstance: ReturnType<typeof createServer> | null = null
 
 let runtime: Runtime | null = null
+let runtimeShutdownPromise: Promise<void> | null = null
+let reconnectShutdownTimeoutCount = 0
+let boxEgressPauseCount = 0
+let egressCapabilityState: 'unknown' | 'ok' | 'unavailable' = 'unknown'
+let egressUnavailableReminder: NodeJS.Timeout | null = null
+let egressPreparationPromise: Promise<EgressNetworkLease> | null = null
+let egressNetworkLease: EgressNetworkLease | null = null
 
 // Jobs executing across all poll loops. stop() waits for these to finish + report before tearing
 // down, so a deploy doesn't orphan them in the app's BullMQ `active` list. Abrupt death (OOM/SIGKILL)
@@ -68,6 +96,10 @@ let runtime: Runtime | null = null
 let inFlightJobs = 0
 
 const DRAIN_TIMEOUT_MS = 25_000
+
+// Max time reconnect waits for the previous runtime's teardown before proceeding (bounded so a wedged
+// teardown cannot silently stall polling). The netns pid-retry in createEgressNetns is the safety net.
+const RECONNECT_SHUTDOWN_TIMEOUT_MS = 10_000
 
 // Sandbox memory/state is UI-only telemetry (the workers page). Computing it needs a full
 // process-table scan (si.processes()), so it must NOT run on the poll hot path — sampling it on
@@ -116,7 +148,7 @@ export const worker = {
             // reclaims that job on disconnect, so kill the runtime now or the original keeps executing
             // to completion and double-runs the requeued copy. (The reconnect path recreates it.)
             if (reason !== 'io client disconnect') {
-                abortInFlightRuntime()
+                void abortInFlightRuntime()
             }
             // Socket.IO does NOT auto-reconnect when the server initiates the disconnect
             // (reason 'io server disconnect' — e.g. the API process restarts/hot-reloads).
@@ -152,10 +184,19 @@ export const worker = {
         stopPollWatchdog()
         stopSandboxInfoSampling()
         await drainInFlightJobs()
-        if (runtime) {
-            await runtime.shutdown(logger)
-            runtime = null
+        await abortInFlightRuntime()
+        if (egressNetworkLease) {
+            const lease = egressNetworkLease
+            egressNetworkLease = null
+            const { error } = await tryCatch(() => lease.release())
+            if (error) {
+                logger.error({ error }, 'Failed to release egress network ownership')
+            }
         }
+        egressPreparationPromise = null
+        egressCapabilityState = 'unknown'
+        stopEgressUnavailableReminder()
+        pagedForEgressUnavailable = false
         socket?.disconnect()
         socket = null
         healthServerInstance?.close()
@@ -186,20 +227,71 @@ async function startPollingWorkers(apiClient: WorkerToApiContract): Promise<void
     }
     // Bring up a fresh runtime on every (re)connect — a prior connection's in-flight job is killed
     // along with its box (usually already done by the disconnect handler), so it fails fast and is
-    // retried instead of lingering on a reused box. Reusing the box made the next generation's poll
-    // loop run a second operation on the same single-operation engine child (acquire() hands back a
-    // busy sandbox) and let the lingering job's lock lapse during the reconnect → BullMQ "stalled";
-    // a deploy disconnects every worker at once, so reuse turned that into mass stalls.
-    abortInFlightRuntime()
+    // retried instead of lingering on a reused box. Await the old shutdown FIRST: netns names are
+    // derived from boxId alone, and createEgressNetns fail-closes if the old isolate is still alive in
+    // that namespace. Fire-and-forget here raced reconnect against live PIDs and bricked every STRICT
+    // job after a rolling deploy. But the await is BOUNDED — a wedged teardown must not silently stall
+    // polling forever (that is its own zero-throughput brick, with no page). On timeout we proceed; the
+    // bounded pid-retry in createEgressNetns then absorbs a not-yet-reaped child, or fails just that job.
+    await boundedShutdownWait(abortInFlightRuntime())
 
-    runtime = createSandboxRuntime({
+    // The await above yields for up to RECONNECT_SHUTDOWN_TIMEOUT_MS. A disconnect in that window sets
+    // polling=false and bumps connectionGeneration, so a fresh connect can start a SECOND
+    // startPollingWorkers that races this one. Bail if we are now stale — otherwise both assign the
+    // module-global `runtime`, and the loser's runtime is leaked (unreachable by abortInFlightRuntime,
+    // still owning its boxId netns/veth/child) while getRuntime() may point at a runtime whose poll
+    // loops already exited on the same generation check.
+    if (connectionGeneration !== generation) {
+        return
+    }
+
+    const localRuntime = createSandboxRuntime({
         concurrency,
         basePath: sandboxConfig.getCacheBasePath(),
         getSettings: () => sandboxConfig.getSandboxSettings(),
+        internalApiUrl: getApiUrl(),
     })
+    runtime = localRuntime
+
+    // Verify STRICT-egress capabilities before taking ANY jobs. If they are missing, pause polling so
+    // this worker idles loudly (zero throughput, obvious) instead of accepting jobs it will fail one by
+    // one. Cached: it will not self-heal on reconnect until the worker is restarted with the fix.
+    if (!(await ensureEgressCapabilities())) {
+        polling = false
+        // No poll loop will run, so nothing will ever mark liveness. The stall watchdog (#14430) would
+        // then see the entry `connect` seeded, call it wedged after POLL_LIVENESS_TIMEOUT_MS and
+        // process.exit(1) — turning a deliberate, operator-actionable pause into a restart loop that
+        // never fixes itself. Deregister the loops instead: a worker that is intentionally not polling
+        // is not a stalled one. The 60s reminder log and the health 503 remain the signal.
+        resetPollLoopLiveness({ loopCount: 0 })
+        if (runtime === localRuntime) {
+            runtime = null
+            const { error } = await tryCatch(() => localRuntime.shutdown(logger))
+            if (error) {
+                logger.error({ error }, 'Failed to shut down runtime after STRICT egress capability failure')
+            }
+        }
+        return
+    }
+
+    // ensureEgressCapabilities awaits; a disconnect in that window can bump generation and abort/replace
+    // `runtime`. Bail without touching a newer generation's runtime, and shut down ours if we still own it.
+    if (connectionGeneration !== generation) {
+        if (runtime === localRuntime) {
+            runtime = null
+            const { error } = await tryCatch(() => localRuntime.shutdown(logger))
+            if (error) {
+                logger.error({ error }, 'Failed to shut down stale runtime after generation bump')
+            }
+        }
+        return
+    }
+    if (isNil(runtime) || runtime !== localRuntime) {
+        return
+    }
 
     // Fire-and-forget: warm the piece cache for this platform's flows without blocking the poll loop.
-    void runtime.prewarm({
+    void localRuntime.prewarm({
         log: logger, 
         apiClient,
         publicApiUrl: ensurePublicApiUrl(workerSettings.getSettings().PUBLIC_URL),
@@ -208,9 +300,8 @@ async function startPollingWorkers(apiClient: WorkerToApiContract): Promise<void
     logger.info({ concurrency }, 'Starting poll loops')
 
     resetPollLoopLiveness({ loopCount: concurrency })
-    const activeRuntime = runtime
     await Promise.all(Array.from({ length: concurrency }, (_, workerIndex) =>
-        pollAndExecute(apiClient, activeRuntime, workerIndex, generation),
+        pollAndExecute(apiClient, localRuntime, workerIndex, generation),
     ))
 }
 
@@ -233,6 +324,22 @@ async function pollAndExecute(apiClient: WorkerToApiContract, runtime: Runtime, 
                 pageOnceForUnreadableWorkerVersion(workerLog)
             }
             await sleep(VERSION_MISMATCH_POLL_PAUSE_MS)
+            continue
+        }
+
+        // The readiness gate only covers the process-wide egress capability class. One box can still go
+        // bad on its own (leftover chain, wedged namespace) and would then fail every job routed to it,
+        // instantly, forever, on a worker that still looks healthy. Back that box off so the damage is one
+        // job per pause window instead of all of them, and keep it countable so ops can alert on the rate.
+        // Not a hard stop: a box that recovers resumes without a restart.
+        if (runtime.isExecutorPaused(workerIndex)) {
+            boxEgressPauseCount++
+            workerLog.error({
+                code: 'WORKER_BOX_EGRESS_UNHEALTHY',
+                pauseMs: BOX_EGRESS_POLL_PAUSE_MS,
+                count: boxEgressPauseCount,
+            }, 'Pausing this box — its STRICT egress setup has failed repeatedly. Check the worker logs for the underlying egress error')
+            await sleep(BOX_EGRESS_POLL_PAUSE_MS)
             continue
         }
 
@@ -312,20 +419,110 @@ async function drainInFlightJobs(): Promise<void> {
     }
 }
 
-// Kill the current runtime (and the job running on it) without awaiting — awaiting the shutdown
-// while a job is in-flight deadlocks (the await never resolves, polling never restarts). Nulling
-// `runtime` lets the next (re)connect create a fresh box.
-function abortInFlightRuntime(): void {
-    if (isNil(runtime)) {
+// Verify the STRICT-egress capabilities once, at settings-load time, and GATE polling on the result so
+// a worker missing CAP_NET_ADMIN or iproute2/iptables idles loudly instead of accepting jobs it will
+// fail one by one (the lazy per-box netns creation would otherwise be the first thing to touch them).
+// The result is cached: an 'unavailable' verdict does NOT self-heal on reconnect — the worker must be
+// restarted once the privileges/tooling are fixed (mirrors the version-skew gate's fail-closed posture).
+async function ensureEgressCapabilities(): Promise<boolean> {
+    const settings = sandboxConfig.getSandboxSettings()
+    const strictIsolate = isIsolateMode(settings.EXECUTION_MODE as ExecutionMode) && settings.NETWORK_MODE === NetworkMode.STRICT
+    if (!strictIsolate) {
+        return true
+    }
+    if (egressCapabilityState === 'unavailable') {
+        return false
+    }
+    if (!isNil(egressNetworkLease)) {
+        return true
+    }
+    const pending = egressPreparationPromise ?? prepareEgressEnvironment({
+        log: logger,
+        allowList: settings.SSRF_ALLOW_LIST,
+    })
+    egressPreparationPromise = pending
+    const { data: lease, error } = await tryCatch(() => pending)
+    if (error || isNil(lease)) {
+        egressCapabilityState = 'unavailable'
+        egressPreparationPromise = null
+        logger.error({ error: String(error) }, EGRESS_UNAVAILABLE_MESSAGE)
+        startEgressUnavailableReminder()
+        pageOnceForEgressUnavailable({ error })
+        return false
+    }
+    egressNetworkLease = lease
+    egressCapabilityState = 'ok'
+    stopEgressUnavailableReminder()
+    logger.info('STRICT egress capabilities and network-namespace ownership verified')
+    return true
+}
+
+// A paused worker stops polling, so it stops sending machine info too, and the combined WORKER_AND_APP
+// container runs no worker health server to 503 from (the app owns AP_PORT). Without a recurring line the
+// only trace of a worker executing nothing is one error at connect followed by silence, and self-hosters
+// have no PAGE_ONCALL_WEBHOOK to catch the page either.
+function startEgressUnavailableReminder(): void {
+    if (!isNil(egressUnavailableReminder)) {
         return
+    }
+    egressUnavailableReminder = setInterval(() => {
+        logger.error({ code: 'WORKER_EGRESS_CAPABILITIES_UNAVAILABLE' }, EGRESS_UNAVAILABLE_MESSAGE)
+    }, EGRESS_UNAVAILABLE_REMINDER_MS)
+    egressUnavailableReminder.unref()
+}
+
+function stopEgressUnavailableReminder(): void {
+    if (isNil(egressUnavailableReminder)) {
+        return
+    }
+    clearInterval(egressUnavailableReminder)
+    egressUnavailableReminder = null
+}
+
+// Kill the current runtime (and the job running on it). Disconnect handlers fire-and-forget this so
+// they never deadlock the socket event loop; reconnect AWAITS the returned promise before creating a
+// new runtime so createEgressNetns never races a still-alive isolate in the same boxId netns.
+function abortInFlightRuntime(): Promise<void> {
+    if (isNil(runtime)) {
+        return runtimeShutdownPromise ?? Promise.resolve()
     }
     const oldRuntime = runtime
     runtime = null
-    void tryCatch(() => oldRuntime.shutdown(logger)).then(({ error }) => {
+    const pending = (async () => {
+        const { error } = await tryCatch(() => oldRuntime.shutdown(logger))
         if (error) {
             logger.error({ error }, 'Failed to shut down runtime')
         }
+    })()
+    runtimeShutdownPromise = pending
+    void pending.finally(() => {
+        if (runtimeShutdownPromise === pending) {
+            runtimeShutdownPromise = null
+        }
     })
+    return pending
+}
+
+// Wait for the old runtime's teardown, but never longer than RECONNECT_SHUTDOWN_TIMEOUT_MS. A wedged
+// teardown (unkillable child, blocked netns op) must not stall polling forever — proceeding on timeout
+// hands the not-yet-freed netns to createEgressNetns, whose bounded pid-retry absorbs a dying child or
+// fails just that one job. The shutdown keeps running in the background regardless.
+async function boundedShutdownWait(shutdown: Promise<void>): Promise<void> {
+    let timer: NodeJS.Timeout | undefined
+    const timeout = new Promise<void>((resolve) => {
+        timer = setTimeout(() => {
+            // Not a page (jobs retry, it is not a brick) but a countable, alertable signal: a rolling
+            // deploy where every worker trips this shows up as a burst of failed first jobs, and this
+            // gives ops a rate to alert on instead of only seeing the downstream job failures.
+            reconnectShutdownTimeoutCount++
+            logger.warn({ code: 'WORKER_RECONNECT_SHUTDOWN_TIMEOUT', timeoutMs: RECONNECT_SHUTDOWN_TIMEOUT_MS, count: reconnectShutdownTimeoutCount }, 'Old runtime teardown exceeded the reconnect budget; proceeding (createEgressNetns will wait for the netns to free or fail just that job)')
+            resolve()
+        }, RECONNECT_SHUTDOWN_TIMEOUT_MS)
+    })
+    await Promise.race([shutdown, timeout])
+    if (timer) {
+        clearTimeout(timer)
+    }
 }
 
 async function executeJob(apiClient: WorkerToApiContract, job: ConsumeJobRequest, runtime: Runtime, workerIndex: number): Promise<JobResult> {
@@ -440,6 +637,7 @@ function getWorkerProps(): WorkerProps {
             SANDBOX_MEMORY_LIMIT: settings.SANDBOX_MEMORY_LIMIT,
             REUSE_SANDBOX: system.get(WorkerSystemProp.REUSE_SANDBOX) ?? 'false',
             version: AP_VERSION,
+            ...spreadIfDefined('egressStatus', egressCapabilityState === 'unknown' ? undefined : egressCapabilityState),
         }
     }
     catch {
@@ -615,6 +813,14 @@ function startHealthServer(): ReturnType<typeof createServer> {
     const healthPaths = new Set(['/worker/health', '/v1/health', '/api/v1/health'])
     const server = createServer((req, res) => {
         if (req.method === 'GET' && req.url && healthPaths.has(req.url)) {
+            // Two distinct unhealthy states, and they are not interchangeable: egress-unavailable is a
+            // deliberate pause that a restart will not clear, a stalled loop is a wedge that a restart
+            // does clear. Report the egress one first so its reason is not masked by the other.
+            if (egressCapabilityState === 'unavailable') {
+                res.writeHead(503, { 'Content-Type': 'application/json' })
+                res.end(JSON.stringify({ status: 'unavailable', reason: 'egress_capabilities' }))
+                return
+            }
             const stalled = !isNil(findStalledPollLoop())
             res.writeHead(stalled ? 503 : 200, { 'Content-Type': 'application/json' })
             res.end(JSON.stringify({ status: stalled ? 'poll_loop_stalled' : 'ok' }))
