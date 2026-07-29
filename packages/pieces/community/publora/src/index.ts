@@ -13,7 +13,8 @@ export const publora = createPiece({
     'Publish and schedule posts to Instagram, TikTok, YouTube, Facebook, Threads, Bluesky, X, Mastodon, LinkedIn and Telegram.',
   auth: publoraAuth,
   minimumSupportedRelease: '0.36.1',
-  logoUrl: 'https://cdn.activepieces.com/pieces/publora.png',
+  logoUrl:
+    'https://raw.githubusercontent.com/publora-team/assets/main/publora-512.png',
   authors: ['publora'],
   categories: [PieceCategory.MARKETING],
   actions: [
