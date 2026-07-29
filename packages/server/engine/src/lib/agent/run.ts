@@ -1,0 +1,52 @@
+import { runAgentTurn } from '@activepieces/core-agent-runtime'
+import { tryCatchSync } from '@activepieces/core-utils'
+import { RunAgentParams, RunAgentResult } from '@activepieces/pieces-framework'
+import { hasToolCall, stepCountIs } from 'ai'
+
+export const agentRunner = {
+    async run({ model, provider, system, prompt, tools, maxSteps, providerOptions, stopOnToolName, onChunk }: RunAgentParams): Promise<RunAgentResult> {
+        const result = await runAgentTurn({
+            model,
+            provider,
+            systemPrompt: system,
+            messages: [{ role: 'user', content: prompt }],
+            tools,
+            ...(providerOptions ? { providerOptions } : {}),
+            log: agentStepLogger,
+            stopWhen: [
+                stepCountIs(maxSteps),
+                ...(stopOnToolName ? [hasToolCall(stopOnToolName)] : []),
+            ],
+            drainStream: async (stream) => {
+                for await (const chunk of stream.fullStream) {
+                    await onChunk(chunk)
+                }
+            },
+        })
+
+        return {
+            streamError: result.streamError,
+            truncatedAfterRetries: result.truncatedAfterRetries,
+            budgetExceeded: result.budgetExceeded,
+            continuations: result.continuations,
+        }
+    },
+}
+
+
+// `console` IS the engine's logger — `worker-socket.ts` patches it to forward to the worker as run
+// stdout/stderr, joining its args with a space. Fields therefore have to be serialized here or
+// they reach the run log as "[object Object]"; Errors need unwrapping too, since JSON.stringify
+// renders them as "{}" and would drop the message that makes the log worth reading.
+function serializeFields(obj: Record<string, unknown>): string {
+    const { data } = tryCatchSync(() => JSON.stringify(obj, (_key, value) =>
+        value instanceof Error ? { message: value.message, stack: value.stack } : value,
+    ))
+    return data ?? ''
+}
+
+const agentStepLogger = {
+    info: (obj: Record<string, unknown>, msg: string) => console.log(msg, serializeFields(obj)),
+    warn: (obj: Record<string, unknown>, msg: string) => console.warn(msg, serializeFields(obj)),
+    error: (obj: Record<string, unknown>, msg: string) => console.error(msg, serializeFields(obj)),
+}
