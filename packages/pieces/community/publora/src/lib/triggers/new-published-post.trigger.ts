@@ -8,27 +8,61 @@ import {
 import { publoraAuth } from '../auth';
 import { publoraApiCall, PubloraPost } from '../common/client';
 
-const polling: Polling<string, Record<string, never>> = {
-  strategy: DedupeStrategy.TIMEBASED,
-  items: async ({ auth, lastFetchEpochMS }) => {
-    const response = await publoraApiCall<{ posts: PubloraPost[] }>({
-      apiKey: auth,
+/** Guards against walking the whole history if the account is very busy. */
+const MAX_PAGES = 20;
+const PAGE_SIZE = 100;
+
+type ListPostsResponse = {
+  posts: PubloraPost[];
+  pagination?: {
+    hasNextPage?: boolean;
+  };
+};
+
+/**
+ * A post group is not filtered by status server-side: a group that succeeded on
+ * one channel and failed on another is `partially_published`, and that success
+ * still deserves to fire the trigger. The per-platform status decides.
+ */
+async function fetchPublishedPosts(apiKey: string, lastFetchEpochMS: number) {
+  const posts: PubloraPost[] = [];
+
+  for (let page = 1; page <= MAX_PAGES; page++) {
+    const response = await publoraApiCall<ListPostsResponse>({
+      apiKey,
       method: HttpMethod.GET,
       resourceUri: '/list-posts',
       query: {
-        status: 'published',
         sortBy: 'updatedAt',
         sortOrder: 'desc',
-        limit: '100',
+        limit: String(PAGE_SIZE),
+        page: String(page),
         ...(lastFetchEpochMS > 0
           ? { fromDate: new Date(lastFetchEpochMS).toISOString() }
           : {}),
       },
     });
 
-    return response.posts.map((post) => ({
-      // A post is published per platform, so its delivery time is the last
-      // update rather than the time it was scheduled.
+    posts.push(...response.posts);
+
+    if (!response.pagination?.hasNextPage) {
+      break;
+    }
+  }
+
+  return posts.filter((post) =>
+    post.platforms.some((platform) => platform.status === 'published')
+  );
+}
+
+const polling: Polling<string, Record<string, never>> = {
+  strategy: DedupeStrategy.TIMEBASED,
+  items: async ({ auth, lastFetchEpochMS }) => {
+    const posts = await fetchPublishedPosts(auth, lastFetchEpochMS);
+
+    return posts.map((post) => ({
+      // Publishing happens per platform, so the delivery time is the last
+      // update rather than the time the post was scheduled.
       epochMilliSeconds: new Date(post.updatedAt).getTime(),
       data: post,
     }));
